@@ -76,7 +76,13 @@ def banner():
 {Style.RESET_ALL}  Vantage v2.0  |  Port Scan + Subdomain + Fingerprint + AD + nmap
   {"─"*55}""")
 
-# ─── Port Scanner ──────────────────────────────────────────────────────────────
+# ─── Port Scanner (fallback path — used only if nmap isn't installed) ────────
+"""
+The primary scan path is run_recon_scan() below, which uses nmap for both
+port discovery AND version/script enrichment in a single pass. This plain
+socket-based scanner only kicks in if nmap isn't on PATH, so the tool still
+works somewhere without it -- just without version/script data.
+"""
 
 COMMON_PORTS = [
     21, 22, 23, 25, 53, 80, 88, 110, 111, 135, 139, 143,
@@ -303,7 +309,8 @@ def fingerprint_http(target, port=80, timeout=5):
 def run_fingerprint(target, open_ports):
     """Run fingerprinting on all discovered web ports."""
     web_ports = [p["port"] for p in open_ports
-                 if p["service"] in ("HTTP", "HTTPS", "HTTP-Alt", "HTTPS-Alt")]
+                 if "http" in (p.get("service") or "").lower()
+                 or p["port"] in (80, 443, 8080, 8443, 8888)]
     results = []
     if not web_ports:
         warn("No web ports found for fingerprinting.")
@@ -359,45 +366,61 @@ def _parse_nmap_xml(xml_output: str) -> dict:
         services[portid] = entry
     return services
 
-def run_nmap_enrichment(ip: str, open_ports: list, timeout: int = 300) -> dict:
-    """Run nmap -sC -sV against the specific ports we already found open."""
-    if not open_ports:
-        return {}
-    if not shutil.which("nmap"):
-        warn("nmap not found on PATH — install it (`apt install nmap`) to enable -sC/-sV enrichment.")
-        return {}
+def run_recon_scan(target: str, ports: list, is_full_range: bool, threads: int,
+                    nmap_timeout: int, grab: bool, use_nmap: bool = True) -> list:
+    """
+    Single-pass port discovery + service enrichment. Runs nmap -sC -sV once
+    (discovery and version/script detection together -- no separate connect
+    scan first). Falls back to the plain threaded connect scanner above only
+    if nmap isn't installed or --no-nmap was passed.
 
-    port_list = ",".join(str(p["port"]) for p in open_ports)
-    info(f"Running nmap -sC -sV against {len(open_ports)} open port(s) "
-         f"(version detection + default scripts, this can take a bit)...")
+    Returns a list of dicts: {port, service, banner, product, version,
+    extrainfo, scripts}. `banner`/`product`/`version`/`extrainfo`/`scripts`
+    are empty/None when the fallback scanner was used (no nmap available).
+    """
+    if use_nmap and shutil.which("nmap"):
+        port_arg = "-p-" if is_full_range else f"-p{','.join(str(p) for p in ports)}"
+        info(f"Running nmap {port_arg} -sC -sV -Pn against {target} "
+             f"({'full 1-65535 range' if is_full_range else str(len(ports)) + ' port(s)'}, "
+             f"single pass — discovery + version/scripts together)...")
 
-    cmd = ["nmap", "-sC", "-sV", "-Pn", "-p", port_list, "-oX", "-", ip]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        warn(f"nmap enrichment timed out after {timeout}s — try narrowing the port list "
-             f"or raising --nmap-timeout.")
-        return {}
-    except FileNotFoundError:
-        warn("nmap not found on PATH.")
-        return {}
+        cmd = ["nmap", "-sC", "-sV", "-Pn", "-T4", port_arg, "-oX", "-", target]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=nmap_timeout)
+        except subprocess.TimeoutExpired:
+            err(f"nmap scan timed out after {nmap_timeout}s — try a smaller port range "
+                f"or raise --nmap-timeout.")
+            return []
+        except FileNotFoundError:
+            warn("nmap not found on PATH — falling back to a plain connect scan.")
+            return run_port_scan(target, ports, threads, grab)
 
-    services = _parse_nmap_xml(proc.stdout)
-    if not services:
-        warn("nmap ran but returned no parseable service data (check nmap's own error output).")
-        return {}
+        services = _parse_nmap_xml(proc.stdout)
+        open_ports = []
+        for port in sorted(services):
+            svc = services[port]
+            version_str = " ".join(filter(None, [svc["product"], svc["version"], svc["extrainfo"]]))
+            open_ports.append({
+                "port": port,
+                "service": svc["name"] or "unknown",
+                "banner": version_str or None,
+                "product": svc["product"], "version": svc["version"],
+                "extrainfo": svc["extrainfo"], "scripts": svc["scripts"]
+            })
+            live_ok(f"Port {port}/tcp  OPEN  {svc['name'] or 'unknown'}" +
+                    (f"  »  {version_str}" if version_str else ""))
+            for script_id, output in svc["scripts"].items():
+                first_line = output.splitlines()[0] if output else ""
+                live_ok(f"    |_{script_id}: {first_line[:100]}")
 
-    for port in sorted(services):
-        svc = services[port]
-        version_str = " ".join(filter(None, [svc["product"], svc["version"], svc["extrainfo"]]))
-        live_ok(f"nmap [{port}]  {svc['name'] or 'unknown'}" +
-                (f"  »  {version_str}" if version_str else ""))
-        for script_id, output in svc["scripts"].items():
-            first_line = output.splitlines()[0] if output else ""
-            live_ok(f"    |_{script_id}: {first_line[:100]}")
-
-    ok(f"nmap enrichment complete — {len(services)} service(s) fingerprinted.")
-    return services
+        if not open_ports:
+            warn("nmap ran but found no open ports (or returned no parseable data).")
+        return open_ports
+    else:
+        if use_nmap:
+            warn("nmap not found on PATH — falling back to a plain connect scan "
+                 "(no version/script data). Install it for full results: apt install nmap")
+        return run_port_scan(target, ports, threads, grab)
 
 
 
@@ -636,7 +659,137 @@ def run_ad_enum(ip, open_ports):
 
     return findings
 
-# ─── /etc/hosts integration ────────────────────────────────────────────────────
+# ─── User Enumeration / RID Brute Force ────────────────────────────────────────
+"""
+Both of these work over the same SMB null/guest session as the checks above,
+via rpcclient (samba-client). --users asks the DC directly for its user list
+(fast, but some DCs restrict it). --rid-brute doesn't ask for a list at all --
+it resolves the domain SID once, then asks "who is SID-500? SID-501? ..." for
+a range of RIDs, which often works even when enumdomusers itself is blocked.
+"""
+
+def _rpc_session_arg(username: str, password: str) -> str:
+    return f"{username}%{password}" if username else ""
+
+def enum_domain_users_rpc(ip: str, username: str = "", password: str = "", timeout: int = 25) -> list:
+    """Enumerate domain users via rpcclient's enumdomusers over a null/guest session."""
+    if not shutil.which("rpcclient"):
+        warn("rpcclient not found on PATH — install it (`apt install smbclient` provides it on Debian/Kali).")
+        return []
+    cmd = ["rpcclient", "-U", _rpc_session_arg(username, password), "-N", ip, "-c", "enumdomusers"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        warn("rpcclient enumdomusers timed out.")
+        return []
+    return re.findall(r"user:\[([^\]]+)\]", out)
+
+def run_user_enum(ip: str) -> list:
+    """--users: try enumdomusers over null session first, then guest."""
+    info("Enumerating domain users via rpcclient (enumdomusers)...")
+    users = enum_domain_users_rpc(ip, "", "")
+    session = "null"
+    if not users:
+        users = enum_domain_users_rpc(ip, "guest", "")
+        session = "guest"
+
+    if users:
+        ok(f"Enumerated {len(users)} domain user(s) via {session} session")
+        for u in users:
+            live_ok(f"  {u}")
+    else:
+        info("No users enumerated via enumdomusers (null and guest both failed or returned nothing).")
+    return users
+
+def get_domain_sid(ip: str, username: str = "", password: str = "", timeout: int = 15):
+    """Resolve the domain SID via rpcclient lsaquery, needed as the base for RID brute forcing."""
+    if not shutil.which("rpcclient"):
+        warn("rpcclient not found on PATH — install it (`apt install smbclient` provides it on Debian/Kali).")
+        return None
+    cmd = ["rpcclient", "-U", _rpc_session_arg(username, password), "-N", ip, "-c", "lsaquery"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        warn("rpcclient lsaquery timed out.")
+        return None
+    m = re.search(r"Domain Sid:\s*(S-1-5-21-[\d-]+)", out)
+    return m.group(1) if m else None
+
+def rid_brute(ip: str, domain_sid: str, rid_low: int = 500, rid_high: int = 1500,
+              username: str = "", password: str = "", batch_size: int = 100, timeout: int = 25) -> list:
+    """
+    RID-cycle a resolved domain SID over [rid_low, rid_high] via rpcclient's
+    lookupsids, batching multiple SIDs into each rpcclient call (rpcclient
+    accepts several SIDs per invocation) so this doesn't spawn one process per RID.
+    Only SID type (1) = SID_NAME_USER is kept -- groups/aliases are filtered out.
+    """
+    if not shutil.which("rpcclient"):
+        warn("rpcclient not found on PATH — install it (`apt install smbclient` provides it on Debian/Kali).")
+        return []
+
+    found = []
+    rids = list(range(rid_low, rid_high + 1))
+    for i in range(0, len(rids), batch_size):
+        batch = rids[i:i + batch_size]
+        sids = [f"{domain_sid}-{rid}" for rid in batch]
+        cmd = ["rpcclient", "-U", _rpc_session_arg(username, password), "-N", ip,
+               "-c", "lookupsids " + " ".join(sids)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            out = proc.stdout + proc.stderr
+        except subprocess.TimeoutExpired:
+            warn(f"lookupsids batch timed out (RIDs {batch[0]}-{batch[-1]}), skipping.")
+            continue
+
+        for line in out.splitlines():
+            m = re.match(r"S-1-5-21-[\d-]+\s+(\S+)\\(\S+)\s+\((\d+)\)", line.strip())
+            if m and m.group(3) == "1":  # SID_NAME_USER
+                found.append(f"{m.group(1)}\\{m.group(2)}")
+
+        live_ok(f"RID brute: {min(i + batch_size, len(rids))}/{len(rids)} RIDs checked, "
+                f"{len(found)} user(s) found so far")
+
+    return found
+
+def run_rid_brute(ip: str, rid_low: int, rid_high: int) -> list:
+    """Top-level: resolve the domain SID (null then guest), then RID-cycle it."""
+    info(f"Resolving domain SID for RID brute force (range {rid_low}-{rid_high})...")
+    sid = get_domain_sid(ip, "", "")
+    session = "null"
+    username = ""
+    if not sid:
+        sid = get_domain_sid(ip, "guest", "")
+        session = "guest"
+        username = "guest"
+
+    if not sid:
+        warn("Could not resolve domain SID via null or guest session — skipping RID brute force.")
+        return []
+
+    ok(f"Domain SID resolved via {session} session: {sid}")
+    info(f"RID-cycling {rid_high - rid_low + 1} RIDs (this can take a while for large ranges)...")
+    users = rid_brute(ip, sid, rid_low, rid_high, username=username)
+
+    if users:
+        ok(f"RID brute force found {len(users)} user(s).")
+    else:
+        info("RID brute force found no users in the given range.")
+    return users
+
+def save_user_list(usernames, filename: str) -> list:
+    """Write deduplicated, DOMAIN\\-prefix-stripped usernames to a flat file, one per line."""
+    clean = set()
+    for u in usernames:
+        clean.add(u.split("\\")[-1] if "\\" in u else u)
+    with open(filename, "w") as f:
+        for u in sorted(clean):
+            f.write(u + "\n")
+    ok(f"Saved {len(clean)} unique username(s) to {filename}")
+    return sorted(clean)
+
+
 
 HOSTS_MARKER_START = "# --- recon.py managed entries ---"
 HOSTS_MARKER_END = "# --- end recon.py managed entries ---"
@@ -708,8 +861,10 @@ def save_json(data, filename):
 def save_csv(data, filename):
     rows = []
     for p in data.get("ports", []):
-        rows.append({"type": "port", "value": p["port"],
-                     "detail": p["service"], "extra": p.get("banner", "")})
+        version_str = " ".join(filter(None, [p.get("product"), p.get("version"), p.get("extrainfo")]))
+        detail = version_str or p.get("banner") or p["service"]
+        extra = ", ".join((p.get("scripts") or {}).keys())
+        rows.append({"type": "port", "value": p["port"], "detail": detail, "extra": extra})
     for s in data.get("subdomains", []):
         rows.append({"type": "subdomain", "value": s["subdomain"],
                      "detail": ", ".join(s["ips"]),
@@ -718,17 +873,14 @@ def save_csv(data, filename):
         rows.append({"type": "fingerprint", "value": f["url"],
                      "detail": str(f.get("status_code")),
                      "extra": ", ".join(f.get("technologies", []))})
-    for port, svc in data.get("nmap_enrichment", {}).items():
-        version_str = " ".join(filter(None, [svc.get("product"), svc.get("version"), svc.get("extrainfo")]))
-        rows.append({"type": "nmap_service", "value": port,
-                     "detail": f"{svc.get('name') or 'unknown'} {version_str}".strip(),
-                     "extra": ", ".join(svc.get("scripts", {}).keys())})
     ad = data.get("ad", {})
     smb_shares = ad.get("smb", {}).get("shares", {})
     for share, info_d in smb_shares.items():
         perms = "/".join(p for p in ("read", "write") if info_d.get(p)) or "no access"
         rows.append({"type": "smb_share", "value": share,
                      "detail": perms, "extra": "unusual" if info_d.get("unusual") else ""})
+    for u in data.get("saved_users", []):
+        rows.append({"type": "user", "value": u, "detail": "", "extra": ""})
     with open(filename, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["type", "value", "detail", "extra"])
         writer.writeheader()
@@ -741,6 +893,19 @@ def print_summary(results):
     print(f"{'═'*55}{Style.RESET_ALL}")
     print(f"  Open ports   : {len(results['ports'])}")
 
+    script_hits = sum(len(p.get("scripts") or {}) for p in results["ports"])
+    enriched = any(p.get("product") or p.get("scripts") for p in results["ports"])
+    if enriched:
+        print(f"  (nmap -sC -sV: {script_hits} script result(s) across open ports)")
+    for p in results["ports"]:
+        version_str = " ".join(filter(None, [p.get("product"), p.get("version"), p.get("extrainfo")]))
+        line = f"    {p['port']:<6} {p['service']:<12}"
+        if version_str:
+            line += f" {version_str}"
+        elif p.get("banner"):
+            line += f" {p['banner'][:60]}"
+        print(line)
+
     subs = results.get("subdomains", [])
     real_subs = [s for s in subs if not s.get("fs_flag")]
     flagged_subs = len(subs) - len(real_subs)
@@ -750,19 +915,6 @@ def print_summary(results):
     print(sub_line)
 
     print(f"  Web services : {len(results['fingerprints'])}")
-
-    nmap_services = results.get("nmap_enrichment", {})
-    if nmap_services:
-        script_hits = sum(len(s.get("scripts", {})) for s in nmap_services.values())
-        print(f"  nmap -sC -sV : {len(nmap_services)} service(s) fingerprinted, "
-              f"{script_hits} script result(s)")
-        for port in sorted(nmap_services):
-            svc = nmap_services[port]
-            version_str = " ".join(filter(None, [svc["product"], svc["version"], svc["extrainfo"]]))
-            line = f"    {port:<6} {svc['name'] or 'unknown':<10}"
-            if version_str:
-                line += f" {version_str}"
-            print(line)
 
     ftp = results.get("ftp_anon", {})
     if ftp.get("enabled"):
@@ -809,12 +961,24 @@ def print_summary(results):
     if hosts.get("updated"):
         print(f"  /etc/hosts   : {len(hosts['entries'])} entries added/refreshed")
 
+    saved_users = results.get("saved_users", [])
+    if saved_users:
+        rpc_count = len(results.get("rpc_users", []))
+        rid_count = len(results.get("rid_brute_users", []))
+        source_parts = []
+        if rpc_count:
+            source_parts.append(f"enumdomusers: {rpc_count}")
+        if rid_count:
+            source_parts.append(f"RID brute: {rid_count}")
+        source_str = f" ({', '.join(source_parts)})" if source_parts else ""
+        print(f"  Users saved  : {len(saved_users)} unique -> {results.get('user_file', 'user.txt')}{source_str}")
+
     techs = set()
     for fp in results["fingerprints"]:
         techs.update(fp.get("technologies", []))
-    for svc in nmap_services.values():
-        if svc.get("product"):
-            techs.add(svc["product"])
+    for p in results["ports"]:
+        if p.get("product"):
+            techs.add(p["product"])
     if techs:
         print(f"  Technologies : {', '.join(sorted(techs))}")
     print(f"{Fore.CYAN}{'═'*55}{Style.RESET_ALL}\n")
@@ -893,9 +1057,17 @@ def main():
     parser.add_argument("--no-ad", action="store_true",
                         help="Skip AD enumeration (SMB null/guest, LDAP anon/guest) even if AD ports are open")
     parser.add_argument("--no-nmap", action="store_true",
-                        help="Skip nmap -sC -sV enrichment on discovered open ports")
+                        help="Force the plain connect scanner instead of nmap (no version/script data)")
     parser.add_argument("--nmap-timeout", type=int, default=300,
-                        help="Timeout in seconds for the nmap -sC -sV enrichment pass (default: 300)")
+                        help="Timeout in seconds for the nmap scan pass (default: 300)")
+    parser.add_argument("--users", action="store_true",
+                        help="Enumerate domain usernames via rpcclient enumdomusers (null/guest session)")
+    parser.add_argument("--rid-brute", action="store_true",
+                        help="RID-cycle the domain SID via rpcclient lookupsids (null/guest session)")
+    parser.add_argument("--rid-range", default="500-1500",
+                        help="RID range for --rid-brute, e.g. 500-1500 (default: 500-1500)")
+    parser.add_argument("--user-file", default="user.txt",
+                        help="Output file for enumerated usernames from --users/--rid-brute (default: user.txt)")
     parser.add_argument("--add-hosts", action="store_true",
                         help="Append discovered domain -> IP mappings to /etc/hosts (requires sudo)")
     parser.add_argument("-L", "--live", action="store_true",
@@ -921,26 +1093,31 @@ def main():
 
     if args.ports == "common":
         ports = COMMON_PORTS
+        is_full_range = False
         threads = args.threads or 100
     elif args.ports == "all":
-        ports = list(range(1, 65536))
+        ports = list(range(1, 65536))  # only used if nmap fallback triggers
+        is_full_range = True
         threads = args.threads or 500
-        info(f"Full scan mode — boosting threads to {threads}")
+        info("Full scan mode — using nmap's -p- (or boosting fallback scanner threads to 500)")
     else:
         ports = parse_ports(args.ports)
+        is_full_range = False
         threads = args.threads or 100
 
     results = {
         "target": target, "ip": ip,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "ports": [], "ftp_anon": {}, "subdomains": [],
-        "fingerprints": [], "ad": {}, "hosts_file": {}, "nmap_enrichment": {}
+        "fingerprints": [], "ad": {}, "hosts_file": {}
     }
 
     start = time.time()
 
-    print(f"\n{Fore.CYAN}[ PORT SCAN ]{Style.RESET_ALL}")
-    results["ports"] = run_port_scan(ip, ports, threads, not args.no_banner)
+    print(f"\n{Fore.CYAN}[ PORT SCAN + SERVICE DETECTION ]{Style.RESET_ALL}")
+    results["ports"] = run_recon_scan(ip, ports, is_full_range, threads,
+                                       args.nmap_timeout, not args.no_banner,
+                                       use_nmap=not args.no_nmap)
     if not results["ports"]:
         warn("No open ports found.")
 
@@ -960,13 +1137,42 @@ def main():
             info("Anonymous FTP login denied.")
 
     ad_ports_open = any(p["port"] in AD_PORTS for p in results["ports"])
-    if not args.no_nmap and results["ports"]:
-        print(f"\n{Fore.CYAN}[ NMAP -sC -sV ENRICHMENT ]{Style.RESET_ALL}")
-        results["nmap_enrichment"] = run_nmap_enrichment(ip, results["ports"], args.nmap_timeout)
-
     if ad_ports_open and not args.no_ad:
         print(f"\n{Fore.CYAN}[ ACTIVE DIRECTORY ENUMERATION ]{Style.RESET_ALL}")
         results["ad"] = run_ad_enum(ip, results["ports"])
+
+    all_found_users = set()
+    for bind_type in ("anonymous", "guest"):
+        all_found_users.update(
+            results.get("ad", {}).get("ldap", {}).get(bind_type, {}).get("users", []))
+
+    if args.users:
+        if ad_ports_open:
+            print(f"\n{Fore.CYAN}[ USER ENUMERATION (rpcclient) ]{Style.RESET_ALL}")
+            rpc_users = run_user_enum(ip)
+            results["rpc_users"] = rpc_users
+            all_found_users.update(rpc_users)
+        else:
+            warn("--users requested but no SMB port (445/139) is open — skipping.")
+
+    if args.rid_brute:
+        if ad_ports_open:
+            print(f"\n{Fore.CYAN}[ RID BRUTE FORCE ]{Style.RESET_ALL}")
+            try:
+                rid_low, rid_high = (int(x) for x in args.rid_range.split("-"))
+            except ValueError:
+                err(f"Invalid --rid-range '{args.rid_range}', expected format like 500-1500. Using default.")
+                rid_low, rid_high = 500, 1500
+            rid_users = run_rid_brute(ip, rid_low, rid_high)
+            results["rid_brute_users"] = rid_users
+            all_found_users.update(rid_users)
+        else:
+            warn("--rid-brute requested but no SMB port (445/139) is open — skipping.")
+
+    if all_found_users:
+        print(f"\n{Fore.CYAN}[ SAVE USERNAMES ]{Style.RESET_ALL}")
+        results["saved_users"] = save_user_list(all_found_users, args.user_file)
+        results["user_file"] = args.user_file
 
     if args.subdomains:
         print(f"\n{Fore.CYAN}[ SUBDOMAIN ENUMERATION ]{Style.RESET_ALL}")
