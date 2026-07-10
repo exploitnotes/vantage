@@ -685,9 +685,15 @@ def print_summary(results):
         guest_ok = ldap.get("guest", {}).get("success")
         if anon_ok or guest_ok:
             mode = "anonymous" if anon_ok else "guest"
-            users = ldap.get("anonymous" if anon_ok else "guest", {}).get("users", [])
+            bind_result = ldap.get("anonymous" if anon_ok else "guest", {})
+            users = bind_result.get("users", [])
             print(f"  {Fore.RED}LDAP bind    : {mode} bind allowed{Style.RESET_ALL}" +
                   (f" ({len(users)} users enumerated)" if users else ""))
+            domain = dn_to_domain(bind_result.get("naming_context"))
+            if domain:
+                dc_hostname = bind_result.get("dc_hostname")
+                host_part = f"  ({dc_hostname}.{domain})" if dc_hostname else ""
+                print(f"  AD domain    : {domain}{host_part}")
         else:
             print(f"  LDAP bind    : rejected (anonymous and guest)")
 
