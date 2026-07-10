@@ -1,0 +1,6 @@
+requests
+dnspython
+colorama
+
+# Optional -- only needed for LDAP anonymous/guest bind checks in AD mode
+ldap3
