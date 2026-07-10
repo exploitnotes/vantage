@@ -15,6 +15,10 @@ binds).
   exact same IP set, they're flagged `[FS]` and excluded from the real count
 - **HTTP fingerprinting** — detects CMS/frameworks/servers from headers and
   response body signatures (WordPress, Laravel, Django, Next.js, etc.)
+- **nmap -sC -sV enrichment** — runs nmap's version detection + default NSE
+  scripts against exactly the ports our own scanner found open (not a blind
+  full rescan), parses the XML output, and folds service/version/script
+  results into the summary, JSON, and CSV output
 - **Anonymous FTP check**
 - **Active Directory enumeration** (auto-triggers when SMB/LDAP ports are open):
   - SMB null session (`''`) and guest session checks via `smbclient`
@@ -36,7 +40,9 @@ pip install -r requirements.txt
 ```
 
 `smbclient` is required for the SMB checks (`apt install smbclient` on
-Debian/Kali).
+Debian/Kali). `nmap` is required for the -sC -sV enrichment pass (`apt install
+nmap`); if it's missing, that step is skipped with a warning and everything
+else still runs.
 
 ## Usage
 
@@ -52,6 +58,10 @@ sudo python3 recon.py 10.10.10.5 -p ad -s --no-fingerprint --add-hosts
 
 # Save a JSON + CSV report
 python3 recon.py target.example.com -o scan_results --format both
+
+# Skip the nmap enrichment pass, or give it more time on a slow/busy target
+python3 recon.py target.example.com --no-nmap
+python3 recon.py target.example.com --nmap-timeout 600
 ```
 
 Run `python3 recon.py --help` for the full option list.

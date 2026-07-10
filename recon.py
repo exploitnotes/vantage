@@ -16,6 +16,9 @@ Features:
   - AD enumeration: SMB null/guest session checks, share listing with
     read/write permission checks, unusual-share flagging, LDAP anonymous/guest
     bind checks with naming-context + user enumeration
+  - nmap -sC -sV enrichment: layers real version detection + default NSE
+    scripts on top of every port our own scanner found open (targeted, not
+    a blind full rescan)
   - --add-hosts: writes discovered domain -> IP mappings into /etc/hosts
     under a managed, idempotent block (requires sudo)
   - --live for real-time per-finding output, or default summarized-only output
@@ -33,6 +36,7 @@ import time
 import shutil
 import subprocess
 import ftplib
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from collections import defaultdict
 
@@ -309,7 +313,93 @@ def run_fingerprint(target, open_ports):
         results.append(fingerprint_http(target, port))
     return results
 
-# ─── AD / SMB / LDAP Enumeration ───────────────────────────────────────────────
+# ─── nmap -sC -sV Enrichment ───────────────────────────────────────────────────
+"""
+Our own port scanner is fast but shallow: connect + a single banner read.
+nmap's -sV (version detection) and -sC (default NSE scripts) dig much deeper
+per port -- proper service/version fingerprinting, script-based checks like
+ssh-hostkey, smb2-security-mode, http-title, ssl-cert, etc.
+
+This runs nmap ONLY against the ports our own scanner already found open --
+not a blind rescan -- so it stays fast even on a big port range.
+"""
+
+def _parse_nmap_xml(xml_output: str) -> dict:
+    """Parse nmap's -oX output into {port: {name, product, version, extrainfo, scripts}}."""
+    services = {}
+    try:
+        root = ET.fromstring(xml_output)
+    except ET.ParseError:
+        return services
+
+    for port_el in root.iter("port"):
+        try:
+            portid = int(port_el.get("portid"))
+        except (TypeError, ValueError):
+            continue
+
+        state_el = port_el.find("state")
+        if state_el is None or state_el.get("state") != "open":
+            continue
+
+        service_el = port_el.find("service")
+        entry = {
+            "name": service_el.get("name") if service_el is not None else None,
+            "product": service_el.get("product") if service_el is not None else None,
+            "version": service_el.get("version") if service_el is not None else None,
+            "extrainfo": service_el.get("extrainfo") if service_el is not None else None,
+            "scripts": {}
+        }
+        for script_el in port_el.findall("script"):
+            script_id = script_el.get("id")
+            output = (script_el.get("output") or "").strip()
+            if script_id:
+                entry["scripts"][script_id] = output
+
+        services[portid] = entry
+    return services
+
+def run_nmap_enrichment(ip: str, open_ports: list, timeout: int = 300) -> dict:
+    """Run nmap -sC -sV against the specific ports we already found open."""
+    if not open_ports:
+        return {}
+    if not shutil.which("nmap"):
+        warn("nmap not found on PATH — install it (`apt install nmap`) to enable -sC/-sV enrichment.")
+        return {}
+
+    port_list = ",".join(str(p["port"]) for p in open_ports)
+    info(f"Running nmap -sC -sV against {len(open_ports)} open port(s) "
+         f"(version detection + default scripts, this can take a bit)...")
+
+    cmd = ["nmap", "-sC", "-sV", "-Pn", "-p", port_list, "-oX", "-", ip]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        warn(f"nmap enrichment timed out after {timeout}s — try narrowing the port list "
+             f"or raising --nmap-timeout.")
+        return {}
+    except FileNotFoundError:
+        warn("nmap not found on PATH.")
+        return {}
+
+    services = _parse_nmap_xml(proc.stdout)
+    if not services:
+        warn("nmap ran but returned no parseable service data (check nmap's own error output).")
+        return {}
+
+    for port in sorted(services):
+        svc = services[port]
+        version_str = " ".join(filter(None, [svc["product"], svc["version"], svc["extrainfo"]]))
+        live_ok(f"nmap [{port}]  {svc['name'] or 'unknown'}" +
+                (f"  »  {version_str}" if version_str else ""))
+        for script_id, output in svc["scripts"].items():
+            first_line = output.splitlines()[0] if output else ""
+            live_ok(f"    |_{script_id}: {first_line[:100]}")
+
+    ok(f"nmap enrichment complete — {len(services)} service(s) fingerprinted.")
+    return services
+
+
 
 DEFAULT_AD_SHARES = {"ADMIN$", "C$", "IPC$", "NETLOGON", "SYSVOL", "PRINT$"}
 
@@ -628,6 +718,11 @@ def save_csv(data, filename):
         rows.append({"type": "fingerprint", "value": f["url"],
                      "detail": str(f.get("status_code")),
                      "extra": ", ".join(f.get("technologies", []))})
+    for port, svc in data.get("nmap_enrichment", {}).items():
+        version_str = " ".join(filter(None, [svc.get("product"), svc.get("version"), svc.get("extrainfo")]))
+        rows.append({"type": "nmap_service", "value": port,
+                     "detail": f"{svc.get('name') or 'unknown'} {version_str}".strip(),
+                     "extra": ", ".join(svc.get("scripts", {}).keys())})
     ad = data.get("ad", {})
     smb_shares = ad.get("smb", {}).get("shares", {})
     for share, info_d in smb_shares.items():
@@ -655,6 +750,19 @@ def print_summary(results):
     print(sub_line)
 
     print(f"  Web services : {len(results['fingerprints'])}")
+
+    nmap_services = results.get("nmap_enrichment", {})
+    if nmap_services:
+        script_hits = sum(len(s.get("scripts", {})) for s in nmap_services.values())
+        print(f"  nmap -sC -sV : {len(nmap_services)} service(s) fingerprinted, "
+              f"{script_hits} script result(s)")
+        for port in sorted(nmap_services):
+            svc = nmap_services[port]
+            version_str = " ".join(filter(None, [svc["product"], svc["version"], svc["extrainfo"]]))
+            line = f"    {port:<6} {svc['name'] or 'unknown':<10}"
+            if version_str:
+                line += f" {version_str}"
+            print(line)
 
     ftp = results.get("ftp_anon", {})
     if ftp.get("enabled"):
@@ -704,6 +812,9 @@ def print_summary(results):
     techs = set()
     for fp in results["fingerprints"]:
         techs.update(fp.get("technologies", []))
+    for svc in nmap_services.values():
+        if svc.get("product"):
+            techs.add(svc["product"])
     if techs:
         print(f"  Technologies : {', '.join(sorted(techs))}")
     print(f"{Fore.CYAN}{'═'*55}{Style.RESET_ALL}\n")
@@ -781,6 +892,10 @@ def main():
                         help="Skip anonymous FTP check")
     parser.add_argument("--no-ad", action="store_true",
                         help="Skip AD enumeration (SMB null/guest, LDAP anon/guest) even if AD ports are open")
+    parser.add_argument("--no-nmap", action="store_true",
+                        help="Skip nmap -sC -sV enrichment on discovered open ports")
+    parser.add_argument("--nmap-timeout", type=int, default=300,
+                        help="Timeout in seconds for the nmap -sC -sV enrichment pass (default: 300)")
     parser.add_argument("--add-hosts", action="store_true",
                         help="Append discovered domain -> IP mappings to /etc/hosts (requires sudo)")
     parser.add_argument("-L", "--live", action="store_true",
@@ -819,7 +934,7 @@ def main():
         "target": target, "ip": ip,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "ports": [], "ftp_anon": {}, "subdomains": [],
-        "fingerprints": [], "ad": {}, "hosts_file": {}
+        "fingerprints": [], "ad": {}, "hosts_file": {}, "nmap_enrichment": {}
     }
 
     start = time.time()
@@ -845,6 +960,10 @@ def main():
             info("Anonymous FTP login denied.")
 
     ad_ports_open = any(p["port"] in AD_PORTS for p in results["ports"])
+    if not args.no_nmap and results["ports"]:
+        print(f"\n{Fore.CYAN}[ NMAP -sC -sV ENRICHMENT ]{Style.RESET_ALL}")
+        results["nmap_enrichment"] = run_nmap_enrichment(ip, results["ports"], args.nmap_timeout)
+
     if ad_ports_open and not args.no_ad:
         print(f"\n{Fore.CYAN}[ ACTIVE DIRECTORY ENUMERATION ]{Style.RESET_ALL}")
         results["ad"] = run_ad_enum(ip, results["ports"])
