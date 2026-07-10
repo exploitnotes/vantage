@@ -333,15 +333,45 @@ def check_smb_session(ip, username, password, timeout=8):
             return result
         if "Sharename" in output:
             result["success"] = True
-            for line in output.splitlines():
-                line = line.strip()
-                if line and not line.startswith(("Sharename", "---", "Server", "Workgroup", "SMB1")):
-                    parts = line.split()
-                    if parts:
-                        result["shares"].append(parts[0])
+            result["shares"] = _parse_smb_share_table(output)
     except subprocess.TimeoutExpired:
         warn(f"smbclient timed out for user '{label}'")
     return result
+
+SMB_SHARE_TYPES = {"Disk", "IPC", "Printer"}
+
+def _parse_smb_share_table(output: str) -> list:
+    """
+    Parse only the actual share table out of `smbclient -L` output.
+
+    smbclient often appends its own status/retry/error lines directly below
+    the table with no blank line separating them (e.g. "Reconnecting with
+    SMB1 for workgroup listing.", "do_connect: Connection to X failed
+    (Error NT_STATUS_...)", "Unable to connect with SMB1 -- no workgroup
+    available"). A naive "skip known header strings" filter treats those as
+    share rows. Instead: once inside the table, only accept a line as a
+    share if its second column is a real share Type (Disk/IPC/Printer);
+    the first line that doesn't match ends the table.
+    """
+    shares = []
+    in_table = False
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Sharename"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line or line.startswith("---"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[1] in SMB_SHARE_TYPES:
+            shares.append(parts[0])
+        else:
+            # First non-matching line -- table's over (hit Server/Workgroup
+            # section, or one of smbclient's own status/error messages).
+            in_table = False
+    return shares
 
 def check_share_access(ip, share, username, password, timeout=8):
     """Check READ/WRITE access on a specific share with given creds."""
@@ -422,9 +452,10 @@ def run_smb_enum(ip):
 def check_ldap_bind(ip, username="", password="", timeout=6):
     """Attempt an LDAP simple bind. username='' => anonymous bind."""
     label = username if username else "(anonymous)"
-    result = {"username": label, "success": False, "naming_context": None, "users": []}
+    result = {"username": label, "success": False, "naming_context": None,
+              "dc_hostname": None, "users": []}
     try:
-        from ldap3 import Server, Connection, ALL, ANONYMOUS, SIMPLE
+        from ldap3 import Server, Connection, ALL, ANONYMOUS, SIMPLE, BASE
     except ImportError:
         warn("ldap3 not installed. Run: pip install ldap3")
         return result
@@ -440,6 +471,20 @@ def check_ldap_bind(ip, username="", password="", timeout=6):
         naming_context = server.info.naming_contexts[0] if server.info.naming_contexts else None
         result["naming_context"] = naming_context
 
+        # rootDSE is usually readable even when the bind has no rights to
+        # search the domain partition -- pulls the DC's own hostname out of
+        # ldapServiceName (format: "domain.tld:hostname$@REALM").
+        try:
+            conn.search(search_base="", search_filter="(objectClass=*)",
+                        search_scope=BASE, attributes=["ldapServiceName"])
+            if conn.entries and hasattr(conn.entries[0], "ldapServiceName"):
+                svc = str(conn.entries[0].ldapServiceName.value or "")
+                m = re.search(r":([^$]+)\$@", svc)
+                if m:
+                    result["dc_hostname"] = m.group(1).lower()
+        except Exception:
+            pass
+
         if naming_context:
             conn.search(search_base=naming_context, search_filter="(objectClass=user)",
                         attributes=["sAMAccountName"], size_limit=200)
@@ -452,6 +497,13 @@ def check_ldap_bind(ip, username="", password="", timeout=6):
         pass
     return result
 
+def dn_to_domain(dn: str):
+    """Convert 'DC=delegate,DC=vl' -> 'delegate.vl'."""
+    if not dn:
+        return None
+    parts = [p.split("=", 1)[1] for p in dn.split(",") if p.strip().upper().startswith("DC=")]
+    return ".".join(parts) if parts else None
+
 def run_ldap_enum(ip):
     """Check LDAP anonymous bind and guest bind, pull naming context + users."""
     info("Checking LDAP anonymous and guest binds...")
@@ -461,6 +513,8 @@ def run_ldap_enum(ip):
     findings["anonymous"] = anon
     if anon["success"]:
         ok(f"Anonymous LDAP bind SUCCEEDED — base DN: {anon['naming_context']}")
+        if anon["dc_hostname"]:
+            ok(f"DC hostname discovered: {anon['dc_hostname']}")
         if anon["users"]:
             ok(f"Enumerated {len(anon['users'])} usernames via anonymous bind")
     else:
@@ -816,6 +870,22 @@ def main():
         for s in results["subdomains"]:
             if not s.get("fs_flag") and s["ips"]:
                 entries.append((s["ips"][0], s["subdomain"]))
+
+        # Pull domain (and DC hostname, if discovered) from LDAP anon/guest
+        # bind results -- this is what makes --add-hosts useful on a bare-IP
+        # AD scan where no subdomain enum ran at all.
+        ldap = results.get("ad", {}).get("ldap", {})
+        for bind_type in ("anonymous", "guest"):
+            bind_result = ldap.get(bind_type, {})
+            if bind_result.get("success") and bind_result.get("naming_context"):
+                domain = dn_to_domain(bind_result["naming_context"])
+                if domain:
+                    entries.append((ip, domain))
+                    dc_hostname = bind_result.get("dc_hostname")
+                    if dc_hostname:
+                        entries.append((ip, f"{dc_hostname}.{domain}"))
+                break  # first successful bind wins
+
         results["hosts_file"] = update_hosts_file(entries)
 
     elapsed = round(time.time() - start, 2)
