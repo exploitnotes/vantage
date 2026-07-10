@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-recon.py — Full Reconnaissance Tool
+Vantage — Full Reconnaissance Tool
 Author  : you
 Version : 2.0
 
@@ -73,7 +73,7 @@ def banner():
   ██████  █████   ██      ██    ██ ██ ██  ██ 
   ██   ██ ██      ██      ██    ██ ██  ██ ██ 
   ██   ██ ███████  ██████  ██████  ██   ████ 
-{Style.RESET_ALL}  Full Recon Tool v2.0  |  Port Scan + Subdomain + Fingerprint + AD
+{Style.RESET_ALL}  Vantage v2.0  |  Port Scan + Subdomain + Fingerprint + AD + nmap
   {"─"*55}""")
 
 # ─── Port Scanner ──────────────────────────────────────────────────────────────
@@ -863,7 +863,7 @@ def main():
     global LIVE_OUTPUT
     banner()
     parser = argparse.ArgumentParser(
-        description="recon.py — Full Recon Tool",
+        description="Vantage — Full Recon Tool",
         formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("target",

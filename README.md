@@ -1,10 +1,10 @@
-# recon.py
+# Vantage
 
 A single-file recon tool for CTF/lab targets and authorized engagements:
 threaded port scanning, subdomain enumeration with wildcard-DNS false-positive
-detection, HTTP tech fingerprinting, anonymous FTP checks, and Active Directory
-enumeration (SMB null/guest sessions, share permissions, LDAP anonymous/guest
-binds).
+detection, HTTP tech fingerprinting, anonymous FTP checks, nmap enrichment, and
+Active Directory enumeration (SMB null/guest sessions, share permissions,
+LDAP anonymous/guest binds).
 
 ## Features
 
@@ -34,8 +34,8 @@ binds).
 ## Install
 
 ```bash
-git clone https://github.com/<your-username>/recon-repo.git
-cd recon-repo
+git clone https://github.com/<your-username>/vantage.git
+cd vantage
 pip install -r requirements.txt
 ```
 
