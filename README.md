@@ -1,10 +1,10 @@
 # recon.py
 
-A single-file recon tool for CTF/lab targets (HTB, VulnLab, THM) and
-authorized engagements: threaded port scanning, subdomain enumeration with
-wildcard-DNS false-positive detection, HTTP tech fingerprinting, anonymous
-FTP checks, and Active Directory enumeration (SMB null/guest sessions,
-share permissions, LDAP anonymous/guest binds).
+A single-file recon tool for CTF/lab targets and authorized engagements:
+threaded port scanning, subdomain enumeration with wildcard-DNS false-positive
+detection, HTTP tech fingerprinting, anonymous FTP checks, and Active Directory
+enumeration (SMB null/guest sessions, share permissions, LDAP anonymous/guest
+binds).
 
 ## Features
 
@@ -42,16 +42,16 @@ Debian/Kali).
 
 ```bash
 # Basic scan
-python3 recon.py target.htb
+python3 recon.py target.example.com
 
 # Full port range + subdomain enum + live output
-python3 recon.py target.htb -p all -s -L
+python3 recon.py target.example.com -p all -s -L
 
 # AD-only port set, skip fingerprinting, add discovered hosts to /etc/hosts
 sudo python3 recon.py 10.10.10.5 -p ad -s --no-fingerprint --add-hosts
 
 # Save a JSON + CSV report
-python3 recon.py target.htb -o scan_results --format both
+python3 recon.py target.example.com -o scan_results --format both
 ```
 
 Run `python3 recon.py --help` for the full option list.
