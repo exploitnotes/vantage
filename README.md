@@ -30,8 +30,8 @@ share permissions, LDAP anonymous/guest binds).
 ## Install
 
 ```bash
-git clone https://github.com/<your-username>/recon.git
-cd recon
+git clone https://github.com/<your-username>/recon-repo.git
+cd recon-repo
 pip install -r requirements.txt
 ```
 
